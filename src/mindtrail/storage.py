@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -240,10 +241,14 @@ class MindTrailStore:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "mindtrail.db"
         self.events_path = self.data_dir / "events.jsonl"
+        self._tx = threading.local()
         self._init_db()
 
     @contextmanager
     def _conn(self, write: bool = False) -> Iterator[sqlite3.Connection]:
+        if getattr(self._tx, "conn", None) is not None:
+            yield self._tx.conn
+            return
         conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
@@ -261,6 +266,23 @@ class MindTrailStore:
             raise
         finally:
             conn.close()
+
+    @contextmanager
+    def transaction(self):
+        """Group related bridge writes. Publish events only after a successful commit."""
+        if getattr(self._tx, "conn", None) is not None:
+            yield
+            return
+        pending = []
+        with self._conn(write=True) as conn:
+            self._tx.conn, self._tx.pending = conn, pending
+            try:
+                yield
+            finally:
+                del self._tx.conn, self._tx.pending
+        if pending:
+            with self.events_path.open("a", encoding="utf-8") as f:
+                f.write("".join(pending))
 
     def _init_db(self) -> None:
         with self._conn() as conn:
@@ -340,6 +362,9 @@ class MindTrailStore:
             payload=payload,
         )
         line = ev.model_dump_json() + "\n"
+        if getattr(self._tx, "pending", None) is not None:
+            self._tx.pending.append(line)
+            return
         with open(self.events_path, "a", encoding="utf-8") as f:
             f.write(line)
 
@@ -783,6 +808,30 @@ class MindTrailStore:
             ).fetchall()
         return [self._row_to_node(r) for r in rows]
 
+    def move_node(self, node_id: str, parent_id: Optional[str], session_id: str) -> None:
+        """Re-parent an existing milestone while preserving all other references."""
+        with self.transaction():
+            node = self.get_node(node_id)
+            task_id = self.get_session(session_id).task_id
+            if node.task_id != task_id or (parent_id and self.get_node(parent_id).task_id != task_id):
+                raise MindTrailError("不能跨任务移动节点")
+            parents = {n.id: [n.parent_id] for n in self.list_nodes(task_id)}
+            for edge in self.list_edges(task_id):
+                if edge.relation == EdgeRelation.depends_on:
+                    parents[edge.from_node].append(edge.to_node)
+            stack, seen = [parent_id], set()
+            while stack:
+                cur = stack.pop()
+                if cur == node_id:
+                    raise MindTrailError("移动会导致循环依赖")
+                if cur and cur not in seen:
+                    seen.add(cur)
+                    stack.extend(parents[cur])
+            with self._conn(write=True) as conn:
+                conn.execute("UPDATE nodes SET parent_id=?, updated_at=? WHERE id=?",
+                             (parent_id, utc_now_iso(), node_id))
+            self._append_event("node.moved", task_id, {"id": node_id, "parent_id": parent_id}, session_id)
+
     def update_node(
         self,
         node_id: str,
@@ -946,6 +995,22 @@ class MindTrailStore:
             session_id=session_id or node.session_id,
         )
         return artifact
+
+    def revise_artifact(self, artifact_id: str, node_id: str, session_id: str,
+                        kind: ArtifactKind, uri: str, description: str) -> Artifact:
+        """Revise a reference in place. Never mutate the file it refers to."""
+        with self.transaction():
+            old = self.get_artifact(artifact_id)
+            if old.node_id != node_id or old.task_id != self.get_session(session_id).task_id:
+                raise MindTrailError("产物不属于指定节点")
+            with self._conn(write=True) as conn:
+                conn.execute(
+                    "UPDATE artifacts SET kind=?, uri=?, description=?, content_preview='' WHERE id=?",
+                    (kind.value, uri, description, artifact_id),
+                )
+            updated = self.get_artifact(artifact_id)
+            self._append_event("artifact.updated", old.task_id, updated.model_dump(mode="json"), session_id)
+            return updated
 
     def get_artifact(self, artifact_id: str) -> Artifact:
         with self._conn() as conn:

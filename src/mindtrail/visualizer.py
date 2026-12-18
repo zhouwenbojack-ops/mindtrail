@@ -676,6 +676,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <script>
 (function() {
   const LIVE_MODE = __LIVE_MODE__;
+  const HOST_PANEL = __HOST_PANEL__;
+  let requestId = 0;
+  function hostRead(op, artifact) {
+    const id = ++requestId;
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        window.removeEventListener("message", receive);
+        reject(new Error("MindTrail 读取超时"));
+      }, 15000);
+      function receive(e) {
+        if (e.source !== parent || e.data?.channel !== "mindtrail.response" || e.data.id !== id) return;
+        clearTimeout(timeout);
+        window.removeEventListener("message", receive);
+        if (e.data.error) reject(new Error(e.data.error));
+        else resolve(e.data.result);
+      }
+      window.addEventListener("message", receive);
+      parent.postMessage({ channel:"mindtrail.request", id, op, artifact }, "*");
+    });
+  }
   const INITIAL_TASK_ID = __INITIAL_TASK_ID__;
 
   let snapshots = [];
@@ -737,19 +757,44 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     renderAll(true);
   }
 
+  let reading = false;
+  let manualTask = false;
   async function fetchLive(force) {
-    if (!LIVE_MODE || (!liveEnabled && !force)) return;
+    if (reading || !LIVE_MODE || (!liveEnabled && !force) || document.hidden) return;
+    reading = true;
     try {
-      const res = await fetch("/api/snapshots", { cache: "no-store" });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (force || JSON.stringify(data) !== JSON.stringify(snapshots)) {
-        snapshots = data;
-        if (!currentTaskId && snapshots.length > 0) currentTaskId = snapshots[0].task.id;
-        populateTaskSelect();
-        renderAll(false);
+      let data, bound;
+      if (HOST_PANEL) {
+        const reply = await hostRead("sync");
+        el("liveBtn").textContent = liveEnabled ? "Live: ON" : "Live: OFF";
+        data = reply.snapshots;
+        bound = reply.task;
+        if (!data) return;
+      } else {
+        const res = await fetch("/api/snapshots", { cache: "no-store" });
+        if (!res.ok) return;
+        data = await res.json();
       }
-    } catch (_) {}
+      if (force || JSON.stringify(data) !== JSON.stringify(snapshots)) {
+        const old = getCurrentSnapshot();
+        const following = timelineIndex === null || timelineIndex === (old?.events.length || 0) - 1;
+        snapshots = data;
+        if (!manualTask && bound) currentTaskId = bound;
+        if (!snapshots.some(s => s.task.id === currentTaskId)) currentTaskId = snapshots[0]?.task.id || null;
+        const changed = currentTaskId !== old?.task.id;
+        if (changed) {
+          selectedNodeId = null;
+          sessionFilter = "";
+          collapsedNodes.clear();
+          el("drawer").classList.add("hidden");
+        }
+        if (following || changed) timelineIndex = null;
+        populateTaskSelect();
+        renderAll(changed || !old?.nodes.length);
+      }
+    } catch (_) {
+      if (HOST_PANEL) el("liveBtn").textContent = "Live: 重连中";
+    } finally { reading = false; }
   }
 
   function getCurrentSnapshot() {
@@ -1007,6 +1052,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     vp.innerHTML = "";
     if (!rawSnap) {
       el("taskBanner").innerHTML = "<h2>暂无任务</h2><p>使用 <code>mindtrail task create</code> 创建探索任务。</p>";
+      if (HOST_PANEL) el("taskBanner").innerHTML = "<h2>暂无任务</h2><p>在 DSH 对话里说「用 MindTrail 创建任务并绑定当前会话」，然后告诉它任务目标。</p>";
       el("statsBar").innerHTML = "";
       return;
     }
@@ -1021,6 +1067,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="meta">状态: <strong>${escapeHtml(t.status)}</strong>${t.workspace ? " · 目录: " + escapeHtml(t.workspace) : ""}</div>
     `;
 
+    if (HOST_PANEL && !snap.nodes.length) {
+      el("taskBanner").insertAdjacentHTML("beforeend", "<p>等待首个节点。可在对话里说「回顾已完成的工作，把结论和产物补到当前任务」。</p>");
+    }
     const counts = { done: 0, active: 0, dead_end: 0, todo: 0, blocked: 0 };
     for (const n of snap.nodes) counts[n.status] = (counts[n.status] || 0) + 1;
     el("statsBar").innerHTML = `
@@ -1534,14 +1583,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let data = embeddedFiles[artId];
     if (LIVE_MODE) {
       try {
-        const res = await fetch(`/api/artifact?id=${encodeURIComponent(artId)}`, { cache: "no-store" });
-        data = await res.json();
+        if (HOST_PANEL) data = await hostRead("preview", artId);
+        else {
+          const res = await fetch(`/api/artifact?id=${encodeURIComponent(artId)}`, { cache: "no-store" });
+          data = await res.json();
+        }
       } catch (e) {
         data = { ok: false, error: "请求本地文件接口失败: " + e };
       }
     }
     if (!data || !data.ok) {
-      alert((data && data.error) || "无法加载该文件内容");
+      const reason = data?.error || "无法加载该文件内容";
+      if (HOST_PANEL) {
+        const hint = document.createElement("p");
+        hint.className = "art-preview";
+        hint.textContent = reason;
+        el("drawerBody").querySelector("[data-open-art='" + artId + "']")?.closest(".art-card")?.append(hint);
+      } else alert(reason);
       return;
     }
     currentModalFile = data;
@@ -1832,6 +1890,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   // Controls
   el("taskSelect").addEventListener("change", (e) => {
+    manualTask = true;
     currentTaskId = e.target.value;
     selectedNodeId = null;
     timelineIndex = null;
@@ -1974,6 +2033,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       liveEnabled = !liveEnabled;
       btn.textContent = liveEnabled ? "Live: ON" : "Live: OFF";
       btn.classList.toggle("toggled", liveEnabled);
+      if (liveEnabled) fetchLive(true);
     });
     setInterval(fetchLive, 2500);
   }
@@ -1991,19 +2051,26 @@ def render_single_file_html(
     initial_task_id: Optional[str] = None,
     live_mode: bool = False,
     embed_files: bool = True,
+    host_panel: bool = False,
 ) -> str:
     """Render a completely self-contained, offline-ready single-file HTML DAG."""
     payload = _serialize_snapshots(snapshots)
     json_str = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
     files_map = {} if (live_mode or not embed_files) else _collect_embedded_files(snapshots)
     files_str = json.dumps(files_map, ensure_ascii=False).replace("</", "<\\/")
-    html = HTML_TEMPLATE.replace("__EMBEDDED_DATA__", json_str)
-    html = html.replace("__EMBEDDED_FILES__", files_str)
-    html = html.replace("__LIVE_MODE__", "true" if live_mode else "false")
-    html = html.replace(
-        "__INITIAL_TASK_ID__",
-        json.dumps(initial_task_id) if initial_task_id else "null",
-    )
+    # Insert values in one pass so placeholders in user notes cannot alter the template.
+    slots = {
+        "__EMBEDDED_DATA__": json_str,
+        "__EMBEDDED_FILES__": files_str,
+        "__LIVE_MODE__": json.dumps(live_mode),
+        "__HOST_PANEL__": json.dumps(host_panel),
+        "__INITIAL_TASK_ID__": json.dumps(initial_task_id).replace("<", "\\u003c"),
+    }
+    html = re.sub("|".join(slots), lambda m: slots[m.group()], HTML_TEMPLATE)
+    if host_panel:
+        policy = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                  "img-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'")
+        html = html.replace("<head>", '<head><meta http-equiv="Content-Security-Policy" content="' + policy + '">', 1)
     return html
 
 

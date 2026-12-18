@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+
+# Local task history and per-machine configuration
+.mindtrail/
+.mindtrail-session
+events.jsonl
+.env
+.env.*
+*.sqlite*
+logs/

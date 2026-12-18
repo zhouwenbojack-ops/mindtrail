@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mindtrail"
+version = "0.2.0"
+description = "Agent-first Python CLI for tracking long-horizon AI exploration graphs, cross-session handoffs, artifacts, and interactive DAG roadmaps."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "typer>=0.12.0",
+    "rich>=13.0.0",
+    "pydantic>=2.0.0",
+    "markdown-it-py>=3.0.0",
+]
+
+[project.scripts]
+mindtrail = "mindtrail.cli:app"
+mindtrail-bridge = "mindtrail.bridge:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

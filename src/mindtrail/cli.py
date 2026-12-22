@@ -198,6 +198,33 @@ def task_list(
     console.print(table)
 
 
+@task_app.command("delete")
+def task_delete(
+    task_id: str = typer.Argument(..., help="Exact task ID, e.g. T-01."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Confirm permanent deletion without prompting."),
+    json_out: bool = typer.Option(False, "--json", help="Output as JSON. Requires --yes."),
+) -> None:
+    """Permanently delete a task, its graph and bindings. Keep external files and event history."""
+    try:
+        store = _get_store()
+        task = store.get_task(task_id)
+        if not yes:
+            if _is_json(json_out):
+                _fail("Task deletion requires --yes in JSON mode.", json_out)
+            typer.confirm(
+                f"Permanently delete {task.id} {task.title!r}, including all nodes, "
+                "session bindings and artifact references? This cannot be undone.",
+                abort=True,
+            )
+        store.delete_task(task.id)
+        if _is_json(json_out):
+            _emit_json({"deleted": task.id})
+        else:
+            typer.echo(f"Deleted {task.id}")
+    except MindTrailError as e:
+        _fail(str(e), json_out)
+
+
 @task_app.command("update")
 def task_update(
     task_id: str = typer.Argument(..., help="Task ID, e.g. T-01."),

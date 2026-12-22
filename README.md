@@ -19,7 +19,7 @@ python3 -m pip install .
 
 ## DSH 对话工作流
 
-安装 dsh-plugins 中的 MindTrail 0.2 插件后，可以直接在 DSH 对话里说以下任意一句。
+安装 dsh-plugins 中的 MindTrail 0.3 插件后，可以直接在 DSH 对话里说以下任意一句。
 
 - 「用 MindTrail 创建任务‘优化索引’，绑定当前会话。目标是让检索测试通过。」
 - 「把这个会话绑定到 MindTrail 任务 T-01，先读交接，再继续验证。」
@@ -56,6 +56,14 @@ mindtrail ui --task T-01
 # 5. 生成 AI Agent 引导 Skill
 mindtrail skill -o ~/.agents/skills/mindtrail/SKILL.md
 ```
+
+## 删除任务
+
+运行 `mindtrail task list` 核对编号，再运行 `mindtrail task delete T-01`。确认提示默认选否。脚本模式需显式传入 `--yes`，例如 `mindtrail task delete T-01 --yes --json`。
+
+在本机 `mindtrail ui` 或 DSH 的 MindTrail 面板中，先选中任务，点击「删除任务」并核对编号和标题。DSH 需要 MindTrail 0.4 和插件 0.3 或更新版本。离线 HTML 和监听非回环地址的网页不提供删除按钮。
+
+删除不可撤销。它会清除该任务的节点、连线、所有 MindTrail 会话及绑定、产物引用。任务编号不再复用。原对话、实际文件、导出副本和 `events.jsonl` 历史仍保留。只想停止跟踪时，可用 `mindtrail task update T-01 --status archived`。
 
 ## 运行测试
 

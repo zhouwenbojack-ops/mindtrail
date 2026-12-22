@@ -64,7 +64,8 @@ def viewer_request(store, params):
     result = {"revision": stamp, "task": task}
     if params["op"] == "viewer":
         result["html"] = render_single_file_html(snaps, initial_task_id=task, live_mode=True,
-                                                  embed_files=False, host_panel=True)
+                                                  embed_files=False, host_panel=True,
+                                                  allow_delete=params.get("allowDelete") is True)
     else:
         result["snapshots"] = _serialize_snapshots(snaps)
     return result

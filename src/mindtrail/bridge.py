@@ -147,6 +147,12 @@ def dispatch(store: MindTrailStore, params: dict) -> dict:
     if op == "create":
         task = store.create_task(title=field(params, "title", required=True), goal=field(params, "goal", 1200))
         return {"task": task.id}
+    if op == "delete":
+        task_id = field(params, "task", required=True)
+        if params.get("confirm") != task_id:
+            raise MindTrailError("请确认要删除的任务编号")
+        store.delete_task(task_id)
+        return {"deleted": task_id}
     if op in {"panel", "status", "bind"}:
         task_id = field(params, "task", required=True)
         task = store.get_task(task_id)

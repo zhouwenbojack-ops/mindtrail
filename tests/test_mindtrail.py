@@ -231,6 +231,73 @@ class TestMindTrailStorageAndCore(unittest.TestCase):
 
         self.assertEqual((s2.id, n2.id, n2b.id, a2.id, e2.id), ("T02-s01", "T02-n01", "T02-n02", "T02-a01", "T02-e01"))
 
+    def test_delete_is_atomic_and_scoped(self) -> None:
+        store = self.store
+        keep = store.create_task("Same title")
+        store.start_session(keep.id, external_id="dsh:keep")
+        before = store.get_task_snapshot(keep.id)
+        target = store.create_task("Same title")
+        first = store.start_session(target.id, external_id="dsh:first")
+        store.start_session(target.id, external_id="dsh:second", parent_session_id=first.id)
+        root = store.add_node(target.id, "Root", session_id=first.id)
+        child = store.add_node(target.id, "Child", parent_id=root.id, session_id=first.id)
+        store.link_nodes(child.id, root.id)
+        file = self.data_dir / "example.txt"
+        file.write_text("keep me", encoding="utf-8")
+        store.add_artifact(root.id, uri=str(file))
+        store.update_task(target.id, status=TaskStatus.archived)
+        snapshot = store.get_task_snapshot(target.id)
+        with self.assertRaises(RuntimeError), store.transaction():
+            store.delete_task(target.id)
+            raise RuntimeError("rollback")
+        self.assertEqual(store.get_task_snapshot(target.id), snapshot)
+        store.delete_task(target.id)
+        self.assertRaises(MindTrailError, store.delete_task, target.id)
+        self.assertEqual(store.get_all_snapshots(), [before])
+        self.assertIsNone(store.session_by_external("dsh:first"))
+        self.assertIsNone(store.session_by_external("dsh:second"))
+        self.assertEqual(file.read_text(encoding="utf-8"), "keep me")
+        with store._conn() as conn:
+            for table in ("nodes", "edges", "sessions", "artifacts"):
+                self.assertIsNone(conn.execute(f"SELECT 1 FROM {table} WHERE task_id=?", (target.id,)).fetchone())
+            self.assertIsNone(conn.execute("SELECT 1 FROM counters WHERE name LIKE ?", ("%:" + target.id,)).fetchone())
+        events = [e.event for e in store.list_events(target.id)]
+        self.assertEqual(events.count("task.deleted"), 1)
+        self.assertEqual(events[-1], "task.deleted")
+        new = store.create_task("New")
+        self.assertNotEqual(new.id, target.id)
+        self.assertRaises(MindTrailError, store.start_session, new.id, external_id="dsh:first", inherited=True)
+        self.assertEqual(store.start_session(new.id, external_id="dsh:first").task_id, new.id)
+
+    def test_delete_http_requires_local_confirmation(self) -> None:
+        from http.client import HTTPConnection
+
+        target = self.store.create_task("Web")
+        offline = render_single_file_html(self.store.get_all_snapshots())
+        self.assertNotIn('<button id="deleteTask"', offline)
+        server, port = bind_ui_server("127.0.0.1", 0, create_ui_handler(self.store))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        origin = f"http://127.0.0.1:{port}"
+
+        def delete(source, confirm, host=None):
+            conn = HTTPConnection("127.0.0.1", port, timeout=3)
+            headers = {"Origin": source, "X-MindTrail-Confirm": confirm}
+            if host:
+                headers["Host"] = host
+            conn.request("DELETE", "/api/tasks/" + target.id, headers=headers)
+            response = conn.getresponse()
+            body = json.loads(response.read())
+            conn.close()
+            return response.status, body
+
+        self.assertEqual(delete("null", target.id)[0], 403)
+        self.assertEqual(delete("http://example.org", target.id, "example.org")[0], 403)
+        self.assertEqual(delete(origin, "T-99")[0], 403)
+        self.assertEqual(delete(origin, target.id), (200, {"deleted": target.id}))
+        self.assertEqual(delete(origin, target.id)[0], 404)
+
     def test_live_ui_html_features(self) -> None:
         from urllib.request import urlopen
 
@@ -253,6 +320,7 @@ class TestMindTrailStorageAndCore(unittest.TestCase):
                 html = resp.read().decode("utf-8")
                 self.assertEqual(resp.status, 200)
                 self.assertIn("ancestor-hl", html)
+                self.assertIn('<button id="deleteTask"', html)
                 self.assertIn("collapsedNodes", html)
                 self.assertIn("打开链接", html)
                 self.assertNotIn("快捷操作", html)
@@ -433,6 +501,28 @@ class TestMindTrailCLI(unittest.TestCase):
     def _run(self, *args: str) -> tuple[int, str]:
         result = self.runner.invoke(app, ["--data-dir", str(self.data_dir), *args])
         return result.exit_code, result.output
+
+    def test_task_delete_confirmation(self) -> None:
+        store = MindTrailStore(self.data_dir)
+        task = store.create_task("Demo")
+        args = ["--data-dir", str(self.data_dir), "task", "delete", task.id]
+        cancelled = self.runner.invoke(app, args, input="n\n")
+        self.assertNotEqual(cancelled.exit_code, 0)
+        self.assertIn(task.title, cancelled.output)
+        refused = self.runner.invoke(app, [*args, "--json"])
+        self.assertNotEqual(refused.exit_code, 0)
+        self.assertIn("--yes", json.loads(refused.output)["error"])
+        self.assertEqual(store.list_tasks(), [task])
+        accepted = self.runner.invoke(app, args, input="y\n")
+        self.assertEqual(accepted.exit_code, 0, accepted.output)
+        self.assertEqual(store.list_tasks(), [])
+        missing = self.runner.invoke(app, [*args, "--yes", "--json"])
+        self.assertNotEqual(missing.exit_code, 0)
+        self.assertIn("not found", json.loads(missing.output)["error"])
+        other = store.create_task("Other")
+        code, out = self._run("--json", "task", "delete", other.id, "-y")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out), {"deleted": other.id})
 
     def test_cli_end_to_end(self) -> None:
         code, out = self._run("task", "create", "Design MindTrail", "--goal", "Build MVP", "--json")

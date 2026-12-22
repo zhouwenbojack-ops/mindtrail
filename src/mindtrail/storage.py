@@ -438,6 +438,24 @@ class MindTrailStore:
             ).fetchall()
         return [self._row_to_task(r) for r in rows]
 
+    def delete_task(self, task_id: str) -> None:
+        """Delete one task and its graph. Keep the global ID counter and append-only log."""
+        with self._conn(write=True) as conn:
+            # Preserve explicit unbinding semantics for delayed DSH inheritance.
+            conn.execute(
+                "INSERT OR IGNORE INTO detached_conversations (external_id) "
+                "SELECT external_id FROM sessions WHERE task_id = ? AND external_id != ''",
+                (task_id,),
+            )
+            # Foreign keys cascade to sessions, nodes, edges and artifact references.
+            if conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,)).rowcount != 1:
+                raise MindTrailError(f"Task '{task_id}' not found.")
+            conn.executemany(
+                "DELETE FROM counters WHERE name = ?",
+                [(f"{kind}:{task_id}",) for kind in ("session", "node", "edge", "artifact")],
+            )
+        self._append_event("task.deleted", task_id, {})
+
     def update_task(
         self,
         task_id: str,
@@ -1073,7 +1091,19 @@ class MindTrailStore:
         )
 
     def get_all_snapshots(self) -> list[TaskSnapshot]:
-        return [self.get_task_snapshot(t.id) for t in self.list_tasks()]
+        # Keep the list and its graphs consistent if another client deletes a task mid-poll.
+        def collect():
+            return [self.get_task_snapshot(t.id) for t in self.list_tasks()]
+
+        if getattr(self._tx, "conn", None) is not None:
+            return collect()
+        with self._conn() as conn:
+            conn.execute("BEGIN")
+            self._tx.conn = conn
+            try:
+                return collect()
+            finally:
+                del self._tx.conn
 
     # ------------------------------------------------------------------
     # Row mappers

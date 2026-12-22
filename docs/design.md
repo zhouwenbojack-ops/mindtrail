@@ -81,6 +81,7 @@ flowchart TB
 - `mindtrail task create <title> [--goal ...] [--workspace ...] [--tags ...]`
 - `mindtrail task list [--status active|done|archived]`
 - `mindtrail task update <task_id> [--status ...] [--goal ...] [--title ...]`
+- `mindtrail task delete <task_id> [--yes]` 按编号永久删除任务。数据库事务级联清除图、会话和产物引用，保留全局编号、外部文件和事件历史，追加 `task.deleted`。
 
 ### 5.2 会话管理与跨会话绑定
 - `mindtrail session start <task_id> [--node T01-n01] [--agent ...] [--from-session T01-s01] [--note ...]`

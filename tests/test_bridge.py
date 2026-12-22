@@ -131,6 +131,21 @@ class BridgeTests(TestCase):
         for parent in [child, root, other]:
             self.assertRaises(MindTrailError, self.call, "revise", node=root, parent=parent)
 
+    def test_delete_unbinds_all_sessions_and_refreshes_view(self):
+        self.call("bind")
+        self.call("bind", external="dsh:other")
+        self.call("add", title="Example")
+        self.assertNotIn('<button id="deleteTask"', self.call("viewer")["html"])
+        first = self.call("viewer", allowDelete=True)
+        self.assertIn('<button id="deleteTask"', first["html"])
+        self.assertRaises(MindTrailError, self.call, "delete")
+        self.assertRaises(MindTrailError, self.call, "delete", confirm="T-99")
+        self.assertRaises(MindTrailError, self.call, "task", action="delete")
+        self.assertEqual(self.call("delete", confirm=self.task), {"deleted": self.task})
+        self.assertEqual(self.call("context"), {})
+        self.assertEqual(self.call("list")["bindings"], {})
+        self.assertEqual(self.call("sync", revision=first["revision"])["snapshots"], [])
+
     def test_native_view_and_live_data(self):
         self.call("bind")
         first = self.call("viewer")

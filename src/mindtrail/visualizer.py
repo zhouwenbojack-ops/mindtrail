@@ -241,6 +241,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   input[type="text"]:focus, select:focus { border-color: var(--accent); }
   button { cursor: pointer; }
   button:hover { background: var(--surface-2); border-color: #94a3b8; }
+  #taskSelect { max-width: min(360px, 65vw); }
+  #deleteTask, #taskNotice.error { color: #b42318; }
+  #deleteTask:hover { background: #fff1f0; border-color: #fda29b; }
+  #taskNotice { font-size: 12px; color: var(--muted); }
+  #taskNotice:empty { display: none; }
   button.toggled { background: #eff6ff; border-color: #93c5fd; color: #1d4ed8; font-weight: 500; }
 
   .spacer { flex: 1; }
@@ -576,6 +581,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <header>
     <div class="brand"><span class="dot"></span> MindTrail</div>
     <select id="taskSelect" title="Select Task"></select>
+    __DELETE_CONTROL__
     <select id="sessionFilter" title="Filter by Session"><option value="">All Sessions</option></select>
     <button id="sessionsBtn" title="展开/收起会话分支面板">会话分支</button>
     <div class="search-wrap" id="searchWrap">
@@ -678,12 +684,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   const LIVE_MODE = __LIVE_MODE__;
   const HOST_PANEL = __HOST_PANEL__;
   let requestId = 0;
-  function hostRead(op, artifact) {
+  function hostRequest(op, fields = {}) {
     const id = ++requestId;
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         window.removeEventListener("message", receive);
-        reject(new Error("MindTrail 读取超时"));
+        reject(new Error("MindTrail 请求超时，请刷新核对任务状态"));
       }, 15000);
       function receive(e) {
         if (e.source !== parent || e.data?.channel !== "mindtrail.response" || e.data.id !== id) return;
@@ -693,7 +699,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         else resolve(e.data.result);
       }
       window.addEventListener("message", receive);
-      parent.postMessage({ channel:"mindtrail.request", id, op, artifact }, "*");
+      parent.postMessage({ channel:"mindtrail.request", id, op, ...fields }, "*");
     });
   }
   const INITIAL_TASK_ID = __INITIAL_TASK_ID__;
@@ -752,20 +758,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   function loadEmbedded() {
     try { snapshots = JSON.parse(el("mindtrail-data").textContent.trim()); } catch (_) { snapshots = []; }
     try { embeddedFiles = JSON.parse(el("mindtrail-files").textContent.trim()); } catch (_) { embeddedFiles = {}; }
-    if (!currentTaskId && snapshots.length > 0) currentTaskId = snapshots[0].task.id;
+    currentTaskId = getCurrentSnapshot()?.task.id || null;
     populateTaskSelect();
     renderAll(true);
   }
 
   let reading = false;
   let manualTask = false;
+  let deleting = false;
   async function fetchLive(force) {
-    if (reading || !LIVE_MODE || (!liveEnabled && !force) || document.hidden) return;
+    if (reading || deleting || !LIVE_MODE || (!liveEnabled && !force) || document.hidden) return;
     reading = true;
+    const previous = snapshots;
     try {
       let data, bound;
       if (HOST_PANEL) {
-        const reply = await hostRead("sync");
+        const reply = await hostRequest("sync");
         el("liveBtn").textContent = liveEnabled ? "Live: ON" : "Live: OFF";
         data = reply.snapshots;
         bound = reply.task;
@@ -775,6 +783,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (!res.ok) return;
         data = await res.json();
       }
+      // Ignore a poll started before a successful deletion.
+      if (previous !== snapshots || deleting) return;
       if (force || JSON.stringify(data) !== JSON.stringify(snapshots)) {
         const old = getCurrentSnapshot();
         const following = timelineIndex === null || timelineIndex === (old?.events.length || 0) - 1;
@@ -782,12 +792,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (!manualTask && bound) currentTaskId = bound;
         if (!snapshots.some(s => s.task.id === currentTaskId)) currentTaskId = snapshots[0]?.task.id || null;
         const changed = currentTaskId !== old?.task.id;
-        if (changed) {
-          selectedNodeId = null;
-          sessionFilter = "";
-          collapsedNodes.clear();
-          el("drawer").classList.add("hidden");
-        }
+        if (changed) resetTaskView();
         if (following || changed) timelineIndex = null;
         populateTaskSelect();
         renderAll(changed || !old?.nodes.length);
@@ -801,9 +806,65 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     return snapshots.find(s => s.task.id === currentTaskId) || snapshots[0] || null;
   }
 
+  function resetTaskView() {
+    selectedNodeId = timelineIndex = currentModalFile = null;
+    sessionFilter = searchQuery = el("searchInput").value = "";
+    collapsedNodes.clear();
+    lastVisibleNodes = [];
+    lastCoords.clear();
+    el("drawer").classList.add("hidden");
+    el("drawerBody").replaceChildren();
+    el("fileModal").classList.remove("open");
+    el("modalBody").replaceChildren();
+    updateSearchResults(null, []);
+  }
+
+  async function deleteCurrentTask() {
+    const task = getCurrentSnapshot()?.task;
+    if (!task || deleting) return;
+    const {id, title} = task;
+    const notice = el("taskNotice");
+    notice.textContent = "";
+    notice.classList.remove("error");
+    deleting = true;
+    el("taskSelect").disabled = el("deleteTask").disabled = true;
+    try {
+      let result;
+      if (HOST_PANEL) {
+        // Only the DSH parent can ask for confirmation outside the sandbox.
+        result = await hostRequest("delete", {task:id, title});
+        if (result.cancelled) return;
+      } else {
+        if (!window.confirm(`永久删除 ${id}「${title}」？\n将删除该任务的所有节点、会话绑定和产物引用，无法撤销。原文件、原对话和事件日志会保留。`)) return;
+        const res = await fetch("/api/tasks/" + encodeURIComponent(id), {
+          method:"DELETE", headers:{"X-MindTrail-Confirm":id}
+        });
+        result = await res.json();
+        if (!res.ok) throw new Error(result.error || "删除失败");
+      }
+      if (result.deleted !== id) throw new Error("未确认删除结果，请刷新核对");
+      snapshots = snapshots.filter(s => s.task.id !== id);
+      currentTaskId = snapshots[0]?.task.id || null;
+      manualTask = false;
+      resetTaskView();
+      populateTaskSelect();
+      renderAll(true);
+      notice.textContent = `已删除 ${id}`;
+    } catch (error) {
+      notice.classList.add("error");
+      notice.textContent = error.message;
+    } finally {
+      deleting = false;
+      el("taskSelect").disabled = !snapshots.length;
+      el("deleteTask").disabled = false;
+    }
+  }
+
   function populateTaskSelect() {
     const sel = el("taskSelect");
     sel.innerHTML = "";
+    sel.disabled = deleting || !snapshots.length;
+    if (el("deleteTask")) el("deleteTask").hidden = !snapshots.length;
     if (snapshots.length === 0) {
       const opt = document.createElement("option");
       opt.textContent = "(暂无任务)";
@@ -1054,6 +1115,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       el("taskBanner").innerHTML = "<h2>暂无任务</h2><p>使用 <code>mindtrail task create</code> 创建探索任务。</p>";
       if (HOST_PANEL) el("taskBanner").innerHTML = "<h2>暂无任务</h2><p>在 DSH 对话里说「用 MindTrail 创建任务并绑定当前会话」，然后告诉它任务目标。</p>";
       el("statsBar").innerHTML = "";
+      populateSessionFilter({});
+      updateTimeline({});
       return;
     }
     populateSessionFilter(rawSnap);
@@ -1580,10 +1643,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   async function openArtifactFile(artId) {
+    const ownerTask = currentTaskId;
     let data = embeddedFiles[artId];
     if (LIVE_MODE) {
       try {
-        if (HOST_PANEL) data = await hostRead("preview", artId);
+        if (HOST_PANEL) data = await hostRequest("preview", {artifact:artId});
         else {
           const res = await fetch(`/api/artifact?id=${encodeURIComponent(artId)}`, { cache: "no-store" });
           data = await res.json();
@@ -1592,6 +1656,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         data = { ok: false, error: "请求本地文件接口失败: " + e };
       }
     }
+    if (ownerTask !== currentTaskId) return;
     if (!data || !data.ok) {
       const reason = data?.error || "无法加载该文件内容";
       if (HOST_PANEL) {
@@ -1889,12 +1954,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   // Controls
+  el("deleteTask")?.addEventListener("click", deleteCurrentTask);
   el("taskSelect").addEventListener("change", (e) => {
     manualTask = true;
     currentTaskId = e.target.value;
-    selectedNodeId = null;
-    timelineIndex = null;
-    el("drawer").classList.add("hidden");
+    if (el("taskNotice")) el("taskNotice").textContent = "";
+    resetTaskView();
     renderAll(true);
   });
   el("sessionFilter").addEventListener("change", (e) => { sessionFilter = e.target.value; renderAll(false); });
@@ -2052,6 +2117,7 @@ def render_single_file_html(
     live_mode: bool = False,
     embed_files: bool = True,
     host_panel: bool = False,
+    allow_delete: bool = False,
 ) -> str:
     """Render a completely self-contained, offline-ready single-file HTML DAG."""
     payload = _serialize_snapshots(snapshots)
@@ -2060,6 +2126,10 @@ def render_single_file_html(
     files_str = json.dumps(files_map, ensure_ascii=False).replace("</", "<\\/")
     # Insert values in one pass so placeholders in user notes cannot alter the template.
     slots = {
+        "__DELETE_CONTROL__": (
+            '<button id="deleteTask" hidden>删除任务</button><span id="taskNotice" role="status"></span>'
+            if live_mode and allow_delete else ""
+        ),
         "__EMBEDDED_DATA__": json_str,
         "__EMBEDDED_FILES__": files_str,
         "__LIVE_MODE__": json.dumps(live_mode),
@@ -2123,15 +2193,38 @@ def create_ui_handler(
             self.end_headers()
             self.wfile.write(body)
 
+        def _local_ui(self) -> bool:
+            address, port = self.server.server_address[:2]
+            return address == "127.0.0.1" and self.headers.get("Host") in {
+                f"127.0.0.1:{port}", f"localhost:{port}",
+            }
+
+        def do_DELETE(self) -> None:
+            match = re.fullmatch(r"/api/tasks/(T-[0-9]+)", self.path)
+            if not match:
+                return self._send_json({"error": "无效的任务地址"}, HTTPStatus.NOT_FOUND)
+            task = match[1]
+            if (not self._local_ui()
+                    or self.headers.get("Origin") != f"http://{self.headers['Host']}"
+                    or self.headers.get("X-MindTrail-Confirm") != task):
+                return self._send_json({"error": "请在本机页面确认删除"}, HTTPStatus.FORBIDDEN)
+            try:
+                store.delete_task(task)
+            except MindTrailError:
+                return self._send_json({"error": "任务已不存在"}, HTTPStatus.NOT_FOUND)
+            self._send_json({"deleted": task})
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             if parsed.path in ("/", "/index.html"):
                 snaps = store.get_all_snapshots()
                 body = render_single_file_html(
-                    snaps, initial_task_id=task_id, live_mode=True
+                    snaps, initial_task_id=task_id, live_mode=True, allow_delete=self._local_ui()
                 ).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
